@@ -1,0 +1,14 @@
+services:
+  drill:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DRILL_DB: /data/drill.sqlite3
+      DRILL_POOL: 192.168.77.10,192.168.77.11,192.168.77.12,192.168.77.13,192.168.77.14,192.168.77.15,192.168.77.16,192.168.77.17,192.168.77.18,192.168.77.19
+    volumes:
+      - drill-data:/data
+    restart: unless-stopped
+
+volumes:
+  drill-data:

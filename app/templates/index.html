@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DHCP 冲突隔离演练台</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>DHCP 冲突隔离演练台</h1>
+  <p class="sub">装机领取 IPv4 → 报冲突 → 隔离复查 → 确认后回池</p>
+  <div class="counts" id="counts"></div>
+</header>
+
+<main>
+  <section class="panel">
+    <h2>1. 领取租约</h2>
+    <form id="lease-form" class="row">
+      <label>设备名 <input name="device_name" value="装机-01" required maxlength="80"></label>
+      <label>MAC <input name="device_mac" placeholder="可选"></label>
+      <label>指定地址 <input name="ip" placeholder="留空则自动分配"></label>
+      <button type="submit">领取</button>
+    </form>
+    <p class="hint">等待回包期间，池中其他可用地址照常发放。</p>
+  </section>
+
+  <section class="panel">
+    <h2>2. 报冲突</h2>
+    <p class="hint">只有现行生效租约才能报冲突：撤下租约并隔离该地址。旧租约回报会被拒绝。</p>
+    <div id="conflict-list" class="stack"></div>
+  </section>
+
+  <section class="panel">
+    <h2>3. 隔离复查</h2>
+    <p class="hint">两次 ARP 探测都正常结束且未见占用，地址才回池。复查可取消并立即重开；晚到的旧探测结果不会解除隔离。</p>
+    <div class="row wrap settings">
+      <label>第一次探测结果
+        <select id="probe-outcome">
+          {% for value, label in probe_results %}
+          <option value="{{ value }}">{{ label }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>第二次探测结果
+        <select id="probe-second"></select>
+      </label>
+      <label>探测延迟 (ms)
+        <input id="probe-delay" type="number" min="0" max="{{ max_delay_ms }}" value="1500">
+      </label>
+    </div>
+    <div id="quarantine-list" class="stack"></div>
+  </section>
+
+  <section class="panel">
+    <h2>地址池</h2>
+    <div id="pool" class="pool"></div>
+  </section>
+
+  <section class="panel">
+    <h2>租约记录</h2>
+    <div id="lease-history" class="stack"></div>
+  </section>
+</main>
+
+<div id="toast" class="toast" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
