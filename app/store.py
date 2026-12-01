@@ -17,6 +17,7 @@ import os
 import sqlite3
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Iterable
 
@@ -42,6 +43,8 @@ OUTCOMES = {PROBE_CLEAR, PROBE_OCCUPIED, PROBE_NO_REPLY, PROBE_ERROR}
 PROBE_RESULTS = {PROBE_CLEAR, PROBE_OCCUPIED, PROBE_NO_REPLY, PROBE_ERROR}
 
 DEFAULT_POOL = [f"192.168.77.{n}" for n in range(10, 20)]
+
+DEFAULT_BUSY_MESSAGE = "保存失败：数据库暂时不可写，本次改动未生效，请稍后重试"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS addresses (
@@ -100,18 +103,35 @@ class ConflictError(Exception):
 
 
 class Store:
-    def __init__(self, db_path: str, pool: Iterable[str] = DEFAULT_POOL):
+    def __init__(self, db_path: str, pool: Iterable[str] = DEFAULT_POOL, timeout: float = 5.0):
         self.db_path = db_path
         self.pool = sorted({ip for ip in pool}, key=ip_sort_key)
         self.lock = threading.RLock()
         if db_path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
-        self.conn = sqlite3.connect(db_path, check_same_thread=False)
+        self.conn = sqlite3.connect(db_path, check_same_thread=False, timeout=timeout)
         self.conn.row_factory = sqlite3.Row
+        if db_path == ":memory:":
+            # 内存库对每个连接都是独立的空库，快照只能共享写连接。
+            self.read_conn = self.conn
+            self.read_lock = self.lock
+        else:
+            # 快照走独立的只读连接：正常时读最近一次提交的状态，且永远
+            # 看不到未提交的半成品改动。busy_timeout 调短：写事务等锁期间
+            # 持有 PENDING 锁会挡住新读者，快照宁可快速失败回退缓存，
+            # 也不能让页面刷新跟着保存操作一起卡住。
+            self.read_conn = sqlite3.connect(db_path, check_same_thread=False, timeout=timeout)
+            self.read_conn.row_factory = sqlite3.Row
+            self.read_conn.execute("PRAGMA query_only = ON")
+            self.read_conn.execute("PRAGMA busy_timeout = 100")
+            self.read_lock = threading.Lock()
+        self._snapshot_cache: dict | None = None
         with self.lock:
             self.conn.executescript(SCHEMA)
             self._seed_pool()
             self.conn.commit()
+            # 预热快照缓存，保证启动即遇锁的极端情况下也有最近提交状态可回退。
+            self._snapshot_cache = self._read_snapshot(self.conn)
 
     # ---------------------------------------------------------------- helpers
     def _seed_pool(self) -> None:
@@ -139,9 +159,39 @@ class Store:
             "SELECT * FROM leases WHERE ip = ? ORDER BY created_at DESC", (ip,)
         ).fetchall()
 
+    @contextmanager
+    def _write_txn(self, busy_message: str = DEFAULT_BUSY_MESSAGE):
+        """Run a write section and commit it.
+
+        If any statement or the commit itself fails (e.g. the database is
+        locked by another connection's read transaction), the transaction is
+        rolled back *immediately* so a later, unrelated commit can never pick
+        up these half-written changes, and the caller gets a 503 telling the
+        operator the save did not happen.
+        """
+        try:
+            yield
+            self.conn.commit()
+        except ConflictError:
+            self.conn.rollback()
+            raise
+        except sqlite3.Error as exc:
+            self.conn.rollback()
+            raise ConflictError("store_busy", busy_message, 503) from exc
+        # 提交成功：把快照缓存推进到刚提交的状态。这样即使随后数据库被
+        # 外部事务锁住，快照回退时返回的也是真正的"最近一次提交"。
+        # （快照 dict 构建后不再修改，单次赋值本身线程安全。）
+        try:
+            self._snapshot_cache = self._read_snapshot(self.conn)
+        except sqlite3.Error:
+            pass
+
     def close(self) -> None:
         with self.lock:
             self.conn.close()
+        if self.read_conn is not self.conn:
+            with self.read_lock:
+                self.read_conn.close()
 
     # ------------------------------------------------------------- operations
     def recover_after_restart(self) -> int:
@@ -150,18 +200,18 @@ class Store:
             rows = self.conn.execute(
                 "SELECT id, ip FROM rechecks WHERE status = ?", (RUN_RUNNING,)
             ).fetchall()
-            for row in rows:
-                self.conn.execute(
-                    "UPDATE rechecks SET status = ?, finished_at = ?, "
-                    "detail = '服务重启，复查未完成，须重做' WHERE id = ?",
-                    (RUN_INTERRUPTED, utcnow(), row["id"]),
-                )
-                self.conn.execute(
-                    "UPDATE addresses SET active_run_id = NULL, updated_at = ? "
-                    "WHERE ip = ? AND active_run_id = ? AND state = ?",
-                    (utcnow(), row["ip"], row["id"], STATE_QUARANTINED),
-                )
-            self.conn.commit()
+            with self._write_txn():
+                for row in rows:
+                    self.conn.execute(
+                        "UPDATE rechecks SET status = ?, finished_at = ?, "
+                        "detail = '服务重启，复查未完成，须重做' WHERE id = ?",
+                        (RUN_INTERRUPTED, utcnow(), row["id"]),
+                    )
+                    self.conn.execute(
+                        "UPDATE addresses SET active_run_id = NULL, updated_at = ? "
+                        "WHERE ip = ? AND active_run_id = ? AND state = ?",
+                        (utcnow(), row["ip"], row["id"], STATE_QUARANTINED),
+                    )
             return len(rows)
 
     def allocate_lease(
@@ -189,19 +239,19 @@ class Store:
 
             lease_id = uuid.uuid4().hex
             now = utcnow()
-            self.conn.execute(
-                "INSERT INTO leases (id, ip, device_name, device_mac, status, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (lease_id, target, name, device_mac, LEASE_ACTIVE, now),
-            )
-            self.conn.execute(
-                "UPDATE addresses SET state = ?, lease_id = ?, device_name = ?, "
-                "device_mac = ?, leased_at = ?, quarantined_at = NULL, "
-                "quarantine_note = NULL, active_run_id = NULL, updated_at = ? "
-                "WHERE ip = ?",
-                (STATE_LEASED, lease_id, name, device_mac, now, now, target),
-            )
-            self.conn.commit()
+            with self._write_txn():
+                self.conn.execute(
+                    "INSERT INTO leases (id, ip, device_name, device_mac, status, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (lease_id, target, name, device_mac, LEASE_ACTIVE, now),
+                )
+                self.conn.execute(
+                    "UPDATE addresses SET state = ?, lease_id = ?, device_name = ?, "
+                    "device_mac = ?, leased_at = ?, quarantined_at = NULL, "
+                    "quarantine_note = NULL, active_run_id = NULL, updated_at = ? "
+                    "WHERE ip = ?",
+                    (STATE_LEASED, lease_id, name, device_mac, now, now, target),
+                )
             return {
                 "lease_id": lease_id,
                 "ip": target,
@@ -231,17 +281,17 @@ class Store:
                     "stale_lease", f"租约 {lease_id} 已失效，冲突回报已拒绝"
                 )
             now = utcnow()
-            self.conn.execute(
-                "UPDATE leases SET status = ?, ended_at = ? WHERE id = ?",
-                (LEASE_WITHDRAWN, now, lease_id),
-            )
-            self.conn.execute(
-                "UPDATE addresses SET state = ?, lease_id = NULL, device_name = NULL, "
-                "device_mac = NULL, leased_at = NULL, quarantined_at = ?, "
-                "quarantine_note = ?, active_run_id = NULL, updated_at = ? WHERE ip = ?",
-                (STATE_QUARANTINED, now, note, now, ip),
-            )
-            self.conn.commit()
+            with self._write_txn():
+                self.conn.execute(
+                    "UPDATE leases SET status = ?, ended_at = ? WHERE id = ?",
+                    (LEASE_WITHDRAWN, now, lease_id),
+                )
+                self.conn.execute(
+                    "UPDATE addresses SET state = ?, lease_id = NULL, device_name = NULL, "
+                    "device_mac = NULL, leased_at = NULL, quarantined_at = ?, "
+                    "quarantine_note = ?, active_run_id = NULL, updated_at = ? WHERE ip = ?",
+                    (STATE_QUARANTINED, now, note, now, ip),
+                )
             return {"ip": ip, "state": STATE_QUARANTINED, "lease_id": lease_id, "quarantined_at": now}
 
     def start_recheck(
@@ -262,16 +312,16 @@ class Store:
                     )
             run_id = uuid.uuid4().hex
             now = utcnow()
-            self.conn.execute(
-                "INSERT INTO rechecks (id, ip, status, outcome, second_outcome, delay_ms, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (run_id, ip, RUN_RUNNING, outcome, second_outcome or outcome, delay_ms, now),
-            )
-            self.conn.execute(
-                "UPDATE addresses SET active_run_id = ?, updated_at = ? WHERE ip = ?",
-                (run_id, now, ip),
-            )
-            self.conn.commit()
+            with self._write_txn():
+                self.conn.execute(
+                    "INSERT INTO rechecks (id, ip, status, outcome, second_outcome, delay_ms, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (run_id, ip, RUN_RUNNING, outcome, second_outcome or outcome, delay_ms, now),
+                )
+                self.conn.execute(
+                    "UPDATE addresses SET active_run_id = ?, updated_at = ? WHERE ip = ?",
+                    (run_id, now, ip),
+                )
             return dict(self.conn.execute("SELECT * FROM rechecks WHERE id = ?", (run_id,)).fetchone())
 
     def cancel_recheck(self, run_id: str) -> dict:
@@ -282,18 +332,18 @@ class Store:
                     "recheck_not_running", f"复查 {run_id} 当前状态为 {run['status']}，无法取消"
                 )
             now = utcnow()
-            self.conn.execute(
-                "UPDATE rechecks SET status = ?, finished_at = ?, detail = '已取消，稍后到达的旧探测结果将被丢弃' "
-                "WHERE id = ?",
-                (RUN_CANCELLED, now, run_id),
-            )
-            row = self.conn.execute("SELECT ip, active_run_id FROM addresses WHERE ip = ?", (run["ip"],)).fetchone()
-            if row is not None and row["active_run_id"] == run_id:
+            with self._write_txn():
                 self.conn.execute(
-                    "UPDATE addresses SET active_run_id = NULL, updated_at = ? WHERE ip = ?",
-                    (now, run["ip"]),
+                    "UPDATE rechecks SET status = ?, finished_at = ?, detail = '已取消，稍后到达的旧探测结果将被丢弃' "
+                    "WHERE id = ?",
+                    (RUN_CANCELLED, now, run_id),
                 )
-            self.conn.commit()
+                row = self.conn.execute("SELECT ip, active_run_id FROM addresses WHERE ip = ?", (run["ip"],)).fetchone()
+                if row is not None and row["active_run_id"] == run_id:
+                    self.conn.execute(
+                        "UPDATE addresses SET active_run_id = NULL, updated_at = ? WHERE ip = ?",
+                        (now, run["ip"]),
+                    )
             return dict(self.conn.execute("SELECT * FROM rechecks WHERE id = ?", (run_id,)).fetchone())
 
     def restart_recheck(
@@ -303,7 +353,13 @@ class Store:
         second_outcome: str | None,
         delay_ms: int,
     ) -> dict:
-        """Cancel the given run and open a fresh one for the same address in one step."""
+        """Cancel the given run and open a fresh one for the same address in one step.
+
+        The cancel + insert + re-point are committed as one transaction.  If the
+        commit fails (database locked), everything is rolled back: the old run
+        keeps running with its recorded progress, late probe replies are still
+        applied to it, and no orphan run is left for a later commit to pick up.
+        """
         with self.lock:
             run = self._recheck(run_id)
             if run["status"] != RUN_RUNNING:
@@ -321,21 +377,23 @@ class Store:
             ):
                 raise ConflictError("not_quarantined", f"{ip} 未处于隔离状态，无法重开复查")
             now = utcnow()
-            self.conn.execute(
-                "UPDATE rechecks SET status = ?, finished_at = ?, detail = '已被新复查取代，旧探测结果将被丢弃' WHERE id = ?",
-                (RUN_CANCELLED, now, run_id),
-            )
             new_id = uuid.uuid4().hex
-            self.conn.execute(
-                "INSERT INTO rechecks (id, ip, status, outcome, second_outcome, delay_ms, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (new_id, ip, RUN_RUNNING, outcome, second_outcome or outcome, delay_ms, now),
-            )
-            self.conn.execute(
-                "UPDATE addresses SET active_run_id = ?, updated_at = ? WHERE ip = ?",
-                (new_id, now, ip),
-            )
-            self.conn.commit()
+            with self._write_txn(
+                "保存失败：数据库暂时不可写，重开未生效；原复查继续有效，请稍后重试"
+            ):
+                self.conn.execute(
+                    "UPDATE rechecks SET status = ?, finished_at = ?, detail = '已被新复查取代，旧探测结果将被丢弃' WHERE id = ?",
+                    (RUN_CANCELLED, now, run_id),
+                )
+                self.conn.execute(
+                    "INSERT INTO rechecks (id, ip, status, outcome, second_outcome, delay_ms, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (new_id, ip, RUN_RUNNING, outcome, second_outcome or outcome, delay_ms, now),
+                )
+                self.conn.execute(
+                    "UPDATE addresses SET active_run_id = ?, updated_at = ? WHERE ip = ?",
+                    (new_id, now, ip),
+                )
             return dict(self.conn.execute("SELECT * FROM rechecks WHERE id = ?", (new_id,)).fetchone())
 
     def record_probe(self, run_id: str, index: int, result: str) -> bool:
@@ -363,19 +421,20 @@ class Store:
                 # A newer run has taken over, or the address is no longer
                 # quarantined: this result belongs to a stale run.
                 return False
-            self.conn.execute(
-                f"UPDATE rechecks SET probe{index} = ? WHERE id = ?", (result, run_id)
-            )
-            updated = self.conn.execute(
-                "SELECT * FROM rechecks WHERE id = ?", (run_id,)
-            ).fetchone()
-            if updated["probe1"] is not None and updated["probe2"] is not None:
-                self._finish_run(updated)
-            else:
-                self.conn.commit()
+            with self._write_txn():
+                self.conn.execute(
+                    f"UPDATE rechecks SET probe{index} = ? WHERE id = ?", (result, run_id)
+                )
+                updated = self.conn.execute(
+                    "SELECT * FROM rechecks WHERE id = ?", (run_id,)
+                ).fetchone()
+                if updated["probe1"] is not None and updated["probe2"] is not None:
+                    self._finish_run(updated)
             return True
 
     def _finish_run(self, run: sqlite3.Row) -> None:
+        """Write the final state of a finished run.  Committed by the caller's
+        ``_write_txn`` together with the second probe result."""
         now = utcnow()
         clean = run["probe1"] == PROBE_CLEAR and run["probe2"] == PROBE_CLEAR
         if clean:
@@ -406,17 +465,37 @@ class Store:
                 "UPDATE addresses SET active_run_id = NULL, updated_at = ? WHERE ip = ? AND active_run_id = ?",
                 (now, run["ip"], run["id"]),
             )
-        self.conn.commit()
 
     def snapshot(self) -> dict:
+        """池状态快照。
+
+        正常走独立只读连接，读到的是最近一次提交的状态。写事务等锁/提交
+        期间 SQLite 的 PENDING 锁会挡住新读者，此时立即回退到最近一次
+        成功读取的缓存——页面看到的始终是最近一次提交的池状态，刷新不会
+        被保存操作卡住。
+        """
+        with self.read_lock:
+            try:
+                snap = self._read_snapshot(self.read_conn)
+            except sqlite3.Error:
+                if self._snapshot_cache is not None:
+                    return self._snapshot_cache
+                snap = None
+            if snap is not None:
+                self._snapshot_cache = snap
+                return snap
+        # 启动后还从未成功读过（极端情况）：随写连接一起等，保证返回真实数据。
         with self.lock:
-            addresses = self.conn.execute("SELECT * FROM addresses").fetchall()
-            rechecks = self.conn.execute(
-                "SELECT * FROM rechecks ORDER BY rowid DESC"
-            ).fetchall()
-            leases = self.conn.execute(
-                "SELECT * FROM leases ORDER BY rowid DESC"
-            ).fetchall()
+            return self._read_snapshot(self.conn)
+
+    def _read_snapshot(self, conn: sqlite3.Connection) -> dict:
+        addresses = conn.execute("SELECT * FROM addresses").fetchall()
+        rechecks = conn.execute(
+            "SELECT * FROM rechecks ORDER BY rowid DESC"
+        ).fetchall()
+        leases = conn.execute(
+            "SELECT * FROM leases ORDER BY rowid DESC"
+        ).fetchall()
         latest_by_ip: dict[str, dict] = {}
         for run in rechecks:  # already newest-first
             latest_by_ip.setdefault(run["ip"], dict(run))

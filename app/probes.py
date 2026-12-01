@@ -11,9 +11,13 @@ current.
 
 from __future__ import annotations
 
+import logging
 import threading
+import time
 
-from .store import Store
+from .store import ConflictError, Store
+
+log = logging.getLogger(__name__)
 
 
 MAX_DELAY_MS = 60_000
@@ -55,11 +59,27 @@ class ProbeSimulator:
             for index, result in ((1, outcome), (2, second_outcome)):
                 if event.wait(self._delay_seconds(delay_ms)):
                     return
-                if not self.store.record_probe(run_id, index, result):
+                if not self._record(run_id, index, result):
                     return
         finally:
             with self._lock:
                 self._events.pop(run_id, None)
+
+    def _record(self, run_id: str, index: int, result: str, attempts: int = 5) -> bool:
+        """Record one probe reply, retrying while the database is unwritable.
+
+        A reply that arrives while a save is waiting on a locked database must
+        still be applied to its run once the database becomes writable again.
+        """
+        for attempt in range(attempts):
+            try:
+                return self.store.record_probe(run_id, index, result)
+            except ConflictError as exc:
+                if exc.code != "store_busy" or attempt == attempts - 1:
+                    log.warning("探测回包写入失败，已放弃 (run=%s): %s", run_id[:8], exc.message)
+                    return False
+                time.sleep(0.3)
+        return False
 
     @staticmethod
     def _delay_seconds(delay_ms: int) -> float:

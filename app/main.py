@@ -42,8 +42,12 @@ class RestartIn(BaseModel):
     delay_ms: int = Field(default=1500, ge=0, le=MAX_DELAY_MS)
 
 
-def create_app(db_path: str | None = None, pool: list[str] | None = None) -> FastAPI:
-    store = Store(db_path or DB_PATH, pool or POOL)
+def create_app(
+    db_path: str | None = None,
+    pool: list[str] | None = None,
+    db_timeout: float = 5.0,
+) -> FastAPI:
+    store = Store(db_path or DB_PATH, pool or POOL, timeout=db_timeout)
     store.recover_after_restart()
     probes = ProbeSimulator(store)
 

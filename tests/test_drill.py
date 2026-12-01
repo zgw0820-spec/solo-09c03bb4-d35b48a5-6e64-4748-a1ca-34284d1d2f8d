@@ -1,3 +1,8 @@
+import contextlib
+import sqlite3
+import threading
+import time
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -8,7 +13,8 @@ POOL = [f"192.168.77.{n}" for n in range(10, 14)]
 
 @pytest.fixture
 def client(tmp_path):
-    app = create_app(str(tmp_path / "drill.sqlite3"), POOL)
+    # 短锁超时：测试里模拟的锁冲突不用等满生产默认的 5 秒。
+    app = create_app(str(tmp_path / "drill.sqlite3"), POOL, db_timeout=0.2)
     with TestClient(app) as c:
         yield c
 
@@ -288,6 +294,117 @@ def test_rejected_restart_does_not_touch_state(client):
     row = store.conn.execute("SELECT status FROM rechecks WHERE id = ?", (run["id"],)).fetchone()
     assert row["status"] == "running"  # not silently cancelled by the failed call
     client.post(f"/api/rechecks/{run['id']}/cancel")
+
+
+@contextlib.contextmanager
+def read_lock_held(db_path):
+    """Hold an external read transaction (SHARED lock) on the database file."""
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    conn.execute("BEGIN")
+    conn.execute("SELECT * FROM addresses").fetchall()
+    try:
+        yield conn
+    finally:
+        conn.execute("ROLLBACK")
+        conn.close()
+
+
+def test_restart_save_failure_rolls_back_and_keeps_old_run(client):
+    """读事务占锁导致重开保存失败：提示值班员，旧复查保留进度，
+    失败的重开不会被之后的租约发放补写。"""
+    quarantine(client)
+    old = start_recheck(client, outcome="occupied", second="occupied", delay=60000)
+    store = client.app.state.store
+    # 旧复查已有第一笔探测进度。
+    assert store.record_probe(old["id"], 1, "occupied") is True
+
+    with read_lock_held(store.db_path):
+        resp = client.post(
+            f"/api/rechecks/{old['id']}/restart",
+            json={"outcome": "clear", "second_outcome": "clear", "delay_ms": 0},
+        )
+        assert resp.status_code == 503
+        assert resp.json()["error"] == "store_busy"
+        assert "原复查继续有效" in resp.json()["message"]
+
+    # 锁释放后：旧复查仍在运行且进度保留，没有产生新复查。
+    a = addr(client, "192.168.77.10")
+    assert a["state"] == "quarantined"
+    assert a["active_run_id"] == old["id"]
+    assert a["recheck"]["id"] == old["id"]
+    assert a["recheck"]["status"] == "running"
+    assert a["recheck"]["probe1"] == "occupied"
+
+    # 给另一地址发租约，不得把这次失败的重开一起写入。
+    lease(client, "装机-77", ip="192.168.77.11")
+    rows = store.conn.execute(
+        "SELECT id, status FROM rechecks WHERE ip = '192.168.77.10'"
+    ).fetchall()
+    assert [r["id"] for r in rows] == [old["id"]]
+    assert rows[0]["status"] == "running"
+    a = addr(client, "192.168.77.10")
+    assert a["active_run_id"] == old["id"]
+    assert a["recheck"]["status"] == "running"
+
+
+def test_restart_save_failure_late_probe_still_handled_by_old_run(client):
+    """等待保存期间到达的回包，在库恢复可写后仍由原复查处理。"""
+    quarantine(client)
+    old = start_recheck(client, outcome="clear", second="clear", delay=60000)
+    store = client.app.state.store
+
+    with read_lock_held(store.db_path):
+        resp = client.post(
+            f"/api/rechecks/{old['id']}/restart",
+            json={"outcome": "occupied", "second_outcome": "occupied", "delay_ms": 0},
+        )
+        assert resp.status_code == 503
+        assert resp.json()["error"] == "store_busy"
+
+    # 库恢复可写后，旧复查的回包仍被它自己处理：两笔 clear 后地址回池。
+    assert store.record_probe(old["id"], 1, "clear") is True
+    assert store.record_probe(old["id"], 2, "clear") is True
+    a = addr(client, "192.168.77.10")
+    assert a["state"] == "available"
+    assert a["recheck"]["id"] == old["id"]
+    assert a["recheck"]["status"] == "succeeded"
+
+
+def test_state_readable_while_restart_waits_for_lock(tmp_path):
+    """保存等锁期间，/api/state 仍能立即返回最近一次提交的池状态；
+    锁在超时前释放时，重开最终保存成功。"""
+    app = create_app(str(tmp_path / "slow.sqlite3"), POOL, db_timeout=5.0)
+    with TestClient(app) as client:
+        quarantine(client)
+        old = start_recheck(client, delay=60000)
+        store = client.app.state.store
+        outcome = {}
+
+        def bg_restart():
+            try:
+                outcome["run"] = store.restart_recheck(old["id"], "clear", "clear", 0)
+            except Exception as exc:  # pragma: no cover - 不应发生
+                outcome["error"] = exc
+
+        with read_lock_held(store.db_path):
+            t = threading.Thread(target=bg_restart)
+            t.start()
+            time.sleep(0.3)  # 写线程正在等锁
+            started = time.time()
+            resp = client.get("/api/state")
+            elapsed = time.time() - started
+            assert resp.status_code == 200
+            assert elapsed < 2.0  # 页面刷新未被保存操作卡住
+            a = next(x for x in resp.json()["addresses"] if x["ip"] == "192.168.77.10")
+            # 看到的是最近一次提交的状态：旧复查仍在运行，没有新复查。
+            assert a["recheck"]["id"] == old["id"]
+            assert a["recheck"]["status"] == "running"
+        t.join(timeout=10)
+        assert not t.is_alive()
+        assert "run" in outcome  # 锁在超时前释放，重开保存成功
+        a = addr(client, "192.168.77.10")
+        assert a["active_run_id"] == outcome["run"]["id"]
+        assert a["recheck"]["id"] == outcome["run"]["id"]
 
 
 @pytest.mark.parametrize("outcome", ["bogus", ""])
